@@ -1,0 +1,423 @@
+---
+title: '[WRITE UP] - VCS Passport 2024 - RE03'
+description: ''
+date: '2025-06-16'
+tags: ['2024', 'Reverse', 'CTF', 'Malware Analysis']
+authors: ['tdeit']
+draft: false
+---
+
+## Overview
+This is a challenge from VCS Passport for those applying to Blue Team positions. Unfortunately, I didn't apply for this program last year, but thanks to my friend, I got this challenge and tried to solve it again.
+
+## Challenge Information
+**The goal** : Find C&C domain of the malware
+![alt text](/blog/img/VCS-passport-2024/image.jpg)
+
+
+## Solution & Analysis
+
+### Stage 1: DLL Side-Loading
+#### Initial Analysis
+After download and extracted the file, I have given `colorcpl.exe`, `colorui.dll` and the folder named `data`.
+![alt text](/blog/img/VCS-passport-2024/image-1.png)
+
+I can surely this challenge is about DLL side-loading after I checked Import Table of `colorcpl.exe` using `PE Explorer`. I can see that it imports the function `LaunchColorCpl`of`colorui.dll`
+
+![alt text](/blog/img/VCS-passport-2024/image-2.png)
+*Import Table of colorcpl.exe*
+
+![alt text](/blog/img/VCS-passport-2024/image-3.png)
+*Export Table of colorui.dll*
+
+When analyzing what `LaunchColorCpl` function do, I will use x64dbg for debugging 
+
+We can observe it executes by open the `rundll32.exe` then process with the command line:
+
+`"C:\\Windows\\System32\\rundll32.exe"  C:\\Users\\Default\\Downloads\\RE\\colorui.dll,#1`
+
+This command loads `colorui.dll` through `rundll32.exe` and calls its first exported function which is `LaunchColorCpl`.
+
+#### Some noticed points
+
+##### Get API Address
+This function retrieves the address of a function from a DLL. 
+It appears to store and reuse previously looked-up addresses, potentially avoiding repeated GetProcAddress calls for the same function name.
+![alt text](/blog/img/VCS-passport-2024/image-5.png)
+
+
+##### API Name Handler
+This function prepares the groundwork for API calls by building a hidden arsenal of function names. 
+It's designed to confuse analysts by dynamically constructing API names at runtime instead of storing them in global variables, effectively hiding the program's true intentions during static analysis.
+![alt text](/blog/img/VCS-passport-2024/image-4.png)
+
+
+##### API Resolve
+The malware will executes that resolved function via `call rax`. When dynamic analysis , setting a breakpoint at the `call rax` instruction allows you to observe which API functions are being resolved and called.
+![alt text](/blog/img/VCS-passport-2024/image-6.png)
+*Implementation on assembly*
+
+
+![alt text](/blog/img/VCS-passport-2024/image-7.png)
+*Implementation on C psuecode*
+
+But this program have `API Name Handler` function so, we can just look at that function and rename variable for easier understanding when doing static analysis.
+
+##### Find Encrypted Shellcode 
+
+This function is a recursive directory searcher. It scans a given folder and all its subfolders to find a file whose content matches a given byte pattern, and returns the matching file path
+![alt text](/blog/img/VCS-passport-2024/image-8.png)
+
+It can be write simply like this:
+
+```c
+std::wstring fnFindEncryptedShellcode(std::wstring folderPath, pattern) {
+    for (auto& file : recursive_directory_iterator(folderPath)) {
+        if (file_content_contains(file, pattern)) {
+            return file.path();
+        }
+    }
+    return L"";
+}
+```
+
+*When debugging this function, I noticed that it will always search folder named `AccountPictures` if the main folder is not found anything match.*
+
+##### Decryption Routine and Execute Shellcode
+
+This function is using a 16-byte key and splitting it into two 8-byte parts (is taken from the first 16 bytes of the file content (encrypted shellcode)
+![alt text](/blog/img/VCS-passport-2024/image-9.png)
+
+Next, It reads two offsets from the file content to determine where the encrypted shellcode starts and ends, then allocates memory and copies the encrypted shellcode chunk into a new buffer.
+![alt text](/blog/img/VCS-passport-2024/image-10.png)
+
+I used `CAPA` to detect some functions that this malware uses, and I found that it uses `DES` algorithm to decrypt the shellcode.
+
+From this point, I look around on Google to compare the implementation of DES algorithm in C++ so I can understand some parts of these code and rename it.
+
+I'm not going dig deeper into the DES algorithm because I didn't understand it well. I only know it uses this algorithm to decrypt the shellcode.
+![alt text](/blog/img/VCS-passport-2024/image-13.png)
+
+![alt text](/blog/img/VCS-passport-2024/image-12.png)
+
+After some set up of DES algorithm, it will decrypt the shellcode by call this function.
+![alt text](/blog/img/VCS-passport-2024/image-14.png)
+
+Finally, it call `VirutalProtect` to allow execution of the shellcode and then executes it using `EnumUILanguagesA`.
+![alt text](/blog/img/VCS-passport-2024/image-11.png)
+#### Flow of the program
+
+After understand some important points, I will start from the beginning of the program and try to understand how it works.
+
+First off, the malware loads some required DLLs (kernel32.dll and Shlwapi.dll). Then, it dynamically resolves the address of the `CreateThread` and uses it to start a new thread that runs the malicious action (`post_pgo_initialization`). 
+
+After that, it resolves `WaitForSingleObject` and calls it to wait for the malicious thread to finish.
+![alt text](/blog/img/VCS-passport-2024/image-15.png)
+
+So next, I will going deeper into the `post_pgo_initialization` :
+
+#####    1. `Copy and Expand Target Folder`
+First, malware prepares the target folder path by copying `C:\Users\Public` into a buffer. It then uses the ExpandEnvironmentStringsW API (resolved dynamically) to expand any environment variables in the path, resulting in the full folder path. 
+But in this case, there are none.
+![alt text](/blog/img/VCS-passport-2024/image-16.png)
+
+
+#####    2. `Check If Path Exists`
+Next, the malware uses `PathFileExistsW` to check if the target folder exists on disk.
+
+![alt text](/blog/img/VCS-passport-2024/image-18.png)
+
+![alt text](/blog/img/VCS-passport-2024/image-17.png)
+
+#####    3. `Find the File Containing Encrypted Shellcode`
+If the file path exists , malware calls function `fnFindEncryptedShellcode` that I explained above, to search the target folder for a file whose content matches a specific byte pattern.
+
+![alt text](/blog/img/VCS-passport-2024/image-19.png)
+
+#####    4. `Read the File Content`
+
+After found the file matched, the malware will dynamically resolves and calls Windows APIs (CreateFileW, GetFileSize, SetFilePointer, ReadFile) to:
++ Open the found file.
++ Get its size.
++ Read the entire file content into a newly allocated buffer
+![alt text](/blog/img/VCS-passport-2024/image-20.png)
+
+#####    5. `Decrypt and Execute the Shellcode`
+
+If the file was read successfully, the code calls `fnDecryptnExecute` I explained above, to:
++ Decrypt the shellcode using a DES-like algorithm.
++ Execute the decrypted shellcode in memory by `EnumUILanguagesA`.
+![alt text](/blog/img/VCS-passport-2024/image-21.png)
+
+
+#### The way to extract shellcode
+
+From now, we have a picture of how the malware works. The next step is to extract the shellcode from the file.
+
+First, the challenge give me a folder named `data` so it must be the folder that the malware will search for the file containing encrypted shellcode.
+
+So I just put it into the path `C:\Users\Public\` then set breakpoint at after the decryption function is called. However, if you know the malware uses APIs like `VirtualAlloc` or `VirtualProtect` to prepare memory for the shellcode or injection, setting a breakpoint on those functions can help you catch the shellcode (next payload) execution even faster.
+
+I set a breakpoint at VirtualProtect, then ran the malware. When the breakpoint hit, `rcx` pointed to the start of the shellcode, and `rdx` contained the size of the shellcode.
+![alt text](/blog/img/VCS-passport-2024/image-22.png)
+
+![alt text](/blog/img/VCS-passport-2024/image-23.png)
+
+After saw the shellcode by using these steps.
+![alt text](/blog/img/VCS-passport-2024/image-25.png)
+
+At first, I considered copying the shellcode directly, but since the shellcode was too large, I decided to dump the entire memory region where the shellcode was loaded. After dumped, I just easily cut by the size from `rdx`.
+![alt text](/blog/img/VCS-passport-2024/image-26.png)
+
+*My script for cutting the shellcode from the dumped memory region:*
+
+```python
+# cut_offset.py
+def cut_file(input_path, output_path, start_offset, end_offset):
+    with open(input_path, 'rb') as f:
+        f.seek(start_offset)
+        data = f.read(end_offset - start_offset)
+    with open(output_path, 'wb') as out:
+        out.write(data)
+
+if __name__ == "__main__":
+    input_file = "dump.bin"
+    output_file = "cut.bin"
+    start = 0x0066C80
+    end = 0x00A9980    
+    cut_file(input_file, output_file, start, end)
+    print(f"Saved cut data from 0x{start:X} to 0x{end:X} into {output_file}")
+
+```
+
+### Stage 2: Shellcode 
+#### Initial Analysis
+After extracting the shellcode, it's a good idea to brainstorm how to analyze it further.
+There are two powerful tools that can help when working with shellcode:
+
+[sclauncher](https://github.com/tdeit/sclauncher) : Useful for running and debugging shellcode, also output PE files from shellcode
+
+[speakeasy](https://github.com/tdeit/speakeasy)   : emulator for analyzing shellcode behavior.
+
+After opening this shellcode in IDA Pro, I noticed several functions that resolve API addresses and create events or services, such as `StartServiceCtrlDispatcherW`, `RegisterServiceCtrlHandler`, `RegisterServiceCtrlHandlerExW`, and `SetServiceStatus`,... Since this is shellcode, the control flow is quite messy.
+
+However, I found one function that works with a large block of data, which I suspect is the main function of the shellcode. So, I decided to skip the other functions and focus my analysis on this main function.
+
+To make debugging easier, I used sclauncher to convert the shellcode into a PE executable and set the entrypoint to the main function I identified:
+
+```Cpp
+sclauncher.exe -f=cut.bin -ep=0x186E -pe -64 -o=stage2.exe
+```
+
+#### Some important functions
+
+##### Decode API Name
+This shellcode have the function decodes an obfuscated API name.
+
+The algorithm is quite simple, it just loops through each character of the encoded API name and decodes it by subtracting 111.
+
+![alt text](/blog/img/VCS-passport-2024/image-28.png)
+
+
+##### Resolve API Address
+This function searches through all loaded DLLs (modules) in the current process to find a specific exported function by name. It does this by:
+
+1. Walking the loaded module list in the Process Environment Block (PEB) to examine each DLL.
+2. Iterating through the export table of each DLL to compare each exported function name with the input string (Target API).
+3. Returning the address of the exported function if a match is found.
+![alt text](/blog/img/VCS-passport-2024/image-27.png)
+
+
+You can read more details about this technique [here](https://idafchev.github.io/exploit/2017/09/26/writing_windows_shellcode.html)
+##### AES Decryption Routine
+
+1. Create Key Schedule
+
+This shellcode using AES-CTF for decrypt next shellocde, so it first expands the 16-byte AES key into a 176-byte round key schedule (using fnKeyExpansion).
+
+![alt text](/blog/img/VCS-passport-2024/image-31.png)
+
+
+![alt text](/blog/img/VCS-passport-2024/image-29.png)
+
+![alt text](/blog/img/VCS-passport-2024/image-30.png)
+
+2. AES Decryption
+
+Next, the shellcode calls a function that implements AES decryption. You can read more about this algorithm [here](https://github.com/tdeit/tiny-AES-c) and compare the code to see the similarities.
+
+![alt text](/blog/img/VCS-passport-2024/image-32.png)
+
+![alt text](/blog/img/VCS-passport-2024/image-33.png)
+
+
+#### Flow of the shellcode
+
+#####   1. Prepare API and Resolve API Addresses
+
+The shellcode starts by decoding obfuscated API names using the DecodeAPIName function. It first resolves the addresses of LoadLibraryExA and GetProcAddress, which are essential for loading additional DLLs and resolving the addresses of other required APIs at runtime.
+
+![alt text](/blog/img/VCS-passport-2024/image-34.png)
+*prepare Obfuscated API names*
+
+![alt text](/blog/img/VCS-passport-2024/image-35.png)
+*Resolve `LoadLibraryExA` and `GetProcAddress`*
+
+
+![alt text](/blog/img/VCS-passport-2024/image-36.png)
+![alt text](/blog/img/VCS-passport-2024/image-38.png)
+*Resolve address of DLL by `LoadLibraryExA` and get address function by `GetProcAddress`*
+
+![alt text](/blog/img/VCS-passport-2024/image-37.png)
+*verifying that all necessary functions are available*
+
+#####   2. Prepare memory for Shellcode
+
+Next, the shellcode prepares memory for the next payload by allocating buffer using `VirtualAlloc`. It then sets the memory protection to PAGE_EXECUTE_READWRITE using `VirtualProtect`.
+
+![alt text](/blog/img/VCS-passport-2024/image-40.png)
+
+#####   3. Prepare Key, Decrypt and Execute Next Payload 
+
+Next, the malware selects the hashing algorithm mode that `CryptCreateHash` will use later. This choice can vary depending on the version or the attacker’s preference.
+In the sample analyzed here, the malware uses the MD5 hash algorithm.
+
+![alt text](/blog/img/VCS-passport-2024/image-39.png)
+
+the malware continues by selecting one of three modes:
+![alt text](/blog/img/VCS-passport-2024/image-41.png)
+
+
+Each mode uses a different value as the `KEY`, but the process is similar:
+
+The malware hashes that value (using MD5 or SHA1), takes the last 4 bytes of the hash, XORs them with a hardcoded value (`0x03088A37`), and checks if the result equals `0xEF8B43`. If the check passes, it proceeds to the AES decryption routine to decrypt and execute the next payload.
+
+![alt text](/blog/img/VCS-passport-2024/image-45.png)
+
+*`Mode 1`*:
+
+The malware takes the first 4 bytes of the encrypted shellcode used.
+
+![alt text](/blog/img/VCS-passport-2024/image-42.png)
+
+
+*`Mode 2`*:
+
+The malware allocates heap memory for the value is taken from `GetAdaptersInfo` using `GetProcessHeap` and `RtlAllocateHeap` and it also uses `VirtualAlloc` to allocate a working buffer. Then, it calls `GetAdaptersInfo` to obtain network adapter information, which is later used as a `KEY` I explained above.
+![alt text](/blog/img/VCS-passport-2024/image-43.png)
+
+*`Mode 3`*:
+
+The malware loops through drive letters and uses `GetVolumeInformationA` to retrieve a volume serial number. Once found, it uses this serial number as the KEY for its hash check.
+![alt text](/blog/img/VCS-passport-2024/image-44.png)
+
+
+
+#### The way to extract shellcode
+
+##### Brute force 4 bytes
+
+After understanding the flow of this shellcode, I realized during debugging that it was operating in mode 3, which uses the volume serial number of the target machine as the key. 
+
+In my case, the serial number for the C: drive was 76654536 (4 bytes).
+
+I checked the data folder provided with the challenge, but can not find file contained the matching value there. Since the required value wasn’t present, I considered brute-forcing possible serial numbers to find one that would satisfy the hash check in the malware.
+
+Here is my brute force script.
+
+```py
+#!/usr/bin/env python3
+import hashlib
+import struct
+from multiprocessing import Pool, cpu_count
+
+def brute_force_chunk(args):
+    start, end, target = args
+    results = []
+    
+    for i in range(start, end):
+        data = struct.pack('<I', i)
+        hash_bytes = hashlib.md5(data).digest()[10:14]
+        if struct.unpack('<I', hash_bytes)[0] == target:
+            results.append(i)
+    
+    return results
+
+def main():
+    target = 0x03088A37 ^ 0xEF8B43
+    max_range = 0xFFFFFFFF  
+        
+    num_cores = cpu_count()
+    chunk_size = max_range // (num_cores * 8)
+    chunks = [(i, min(i + chunk_size, max_range), target) 
+              for i in range(0, max_range, chunk_size)]
+    
+    with Pool(num_cores) as pool:
+        results = pool.map(brute_force_chunk, chunks)
+    
+    found = [serial for chunk in results for serial in chunk]
+    
+    for serial in found:
+        print(f"0x{serial:08X}")
+
+if __name__ == "__main__":
+    main()
+
+# 0x95FCE4BA
+# 0xF22B5592
+```
+
+##### Debugging and dump shellocde
+
+I set a breakpoint at `GetVolumeInformationA` and jumped to the address of `r9`. After step over, this API writes the volume serial number to that address. Then, I replaced the value at that address with the serial number I found.
+![alt text](/blog/img/VCS-passport-2024/image-46.png)
+
+
+Then, I set a breakpoint at the function responsible for decryption, stepped over it, and dumped the value of the `rdx` (that pointed to decrypted shellcode).
+![alt text](/blog/img/VCS-passport-2024/image-47.png)
+
+
+
+
+### Stage 3: Cobalt Strike Beacon
+
+#### Initial Analysis
+
+After dumped the shellcode, I recognized it is a Cobalt Strike Beacon. Because it have the header `MZARUH`
+
+![alt text](/blog/img/VCS-passport-2024/image-48.png)
+
+
+When searching this, I found [this blog]() and understand that CS Beacon is designed to connect back to a command and control (C2) team server and receive instructions.
+
+When I opened the dumped shellcode in IDA Pro, I noticed that it only detected a few functions—mainly those related to resolving DLL functions via the PEB and call a few API for something. Most of this shellcode appeared as large blocks of data with nothing code and functions detetced. Even after examining the assembly and attempting to analyze it, there was nothing useful.
+
+
+At this point, I think that static analysis with IDA Pro is not effective, so I would use some emulation tools like `Speakeasy` to better understand the shellcode’s behavior
+![alt text](/blog/img/VCS-passport-2024/image-49.png)
+
+So, I used Speakeasy to emulate the shellcode. I observed it resolving API addresses and calling various Windows cryptography APIs, but the overall behavior was still unclear.
+However, I was able to capture the C2 domain during emulation
+
+![alt text](/blog/img/VCS-passport-2024/image-51.png)
+
+
+![alt text](/blog/img/VCS-passport-2024/image-50.png)
+
+
+#### C&C Domain
+
+
+`portal.tandanssc.com`
+
+
+## Conclusion
+
+This challenge is fun and interesting because it involves multiple stages of malware analysis, including DLL side-loading, shellcode extraction, and Cobalt Strike Beacon analysis.
+
+I leanred a lot about some techniques and know some strongs tools that can help analyze shellcode Windows.
+
+I hope this write-up provides clear and accurate explanations. If you notice any mistakes or have suggestions, please let me know—I'm always learning and appreciate any feedback or corrections! If you have any questions, feel free to reach out.
+
+Big thanks to my teammate `Raizordart` and [Pandakewt](https://pandakewt.net/) for helping run my brute force script faster.
+
