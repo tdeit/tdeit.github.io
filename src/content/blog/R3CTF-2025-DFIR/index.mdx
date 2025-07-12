@@ -1,0 +1,408 @@
+---
+title: '[WRITE UP] - R3CTF 2025 - DFIR II & III'
+description: ''
+date: '2025-07-08'
+tags: ['2025', 'Reverse', 'Threat Hunting' ,'DFIR', 'CTF']
+authors: ['tdeit']
+draft: false
+---
+
+# Overview
+
+Last weekend, I participated [R3CTF 2025](https://ctftime.org/event/2731) (*organized by [r3kapig](https://ctftime.org/team/58979)*) with [TMQ](https://tmqisme.github.io/) and `ngname` as `FPTU Ethial Hackers Club` team. 
+
+We got first blood in 2 challenges, which are `DFIR II` (in time) and `DFIR III` (after CTF end 16 minutes).
+
+
+![alt text](/blog/img/R3CTF-2025/img-2.png)
+
+![alt text](/blog/img/R3CTF-2025/img-3.png)
+
+## DFIR II : fake news
+
+![alt text](/blog/img/R3CTF-2025/img.png)
+
+
+### Challenge Information
+After download and extract zip the file zip given named `Evidence`, I got 2 files: `dump.raw` and `capture.pcapng`.
+
+For `dump.raw` , it lead to used [Volatility](https://github.com/volatilityfoundation/volatility3) framework to analyze memory dump.
+
+And for `capture.pcapng`, it used [Wireshark](https://www.wireshark.org/) to analyze network traffic.
+![alt text](/blog/img/R3CTF-2025/img-4.png)
+
+
+### Question 1
+`What is the download link of the malware?`
+
+To locate the download link, I used Volatility’s filescan plugin to parse all file-related artifacts in memory and redirected the output to scan.txt for easier string searching:
+```
+python vol.py -f dump.raw windows.filescan > scan.txt
+```
+
+I suspected the link might be found in `History` file (browser's history), so I will dumped it to see it.
+
+I used the following commands to locate and dump the browser `History` file:
+
+```
+strings scan.txt | grep History
+
+python vol.py -f dump.raw windows.dumpfiles --virtaddr 0xd70a17e4f6c0
+```
+
+![alt text](/blog/img/R3CTF-2025/img-32.png)
+
+
+The link above `gofile` that was used to trick users into downloading the fake `ChromeInstaller`. However, the page has since been taken down by the author, so it is no longer accessible.
+![alt text](/blog/img/R3CTF-2025/img-33.png)
+
+
+#### Answer 
+
+`https://gofile.io/d/snrbgl`
+
+### Question 2
+`What is the md5 value of the command executed by the first stage payload of the malware?`
+
+**Analyze:**
+In most malware campaigns, the first-stage payload is responsible for initial execution, which often includes downloading or installing additional components.
+
+
+After got the download link, I tried go to that link to check if it is still available or not. If it is not, I think I have to continue analyze the memory dump.
+
+But it still there, so I downloaded and extract that file.
+
+I got 3 files after extracted: `ChromeInstaller.msi`, `ChromeUpdate.pdf`, and `config.mst`.
+
+`ChromeUpdate.pdf` quite suspicious, although the file appears to be a `.pdf`, it is actually a Windows shortcut ( `.lnk`) file. 
+This is a common technique used in phishing attacks to trick users into thinking the file is harmless.
+
+
+
+
+![alt text](/blog/img/R3CTF-2025/img-5.png)
+
+When right-clicked and chose "**Open file location**",  it pointed to:
+```
+ C:\Windows\System32\msiexec.exe
+```
+![alt text](/blog/img/R3CTF-2025/img-6.png)
+This indicates that the shortcut is designed to execute a command using msiexec.exe, the built-in Windows Installer executable.
+
+
+
+By right-clicked and chose "**Properties**", I found the full command:
+
+![alt text](/blog/img/R3CTF-2025/img-7.png)
+
+```
+C:\Windows\System32\msiexec.exe /qn /i ChromeInstaller.msi TRANSFORMS=config.mst
+```
+**Command Breakdown:**
+
+| Component                | Meaning                                                        |
+| ------------------------ | -------------------------------------------------------------- |
+| `msiexec.exe`            | The Windows Installer executable                               |
+| `/qn`                    | Quiet mode – no GUI shown during installation                  |
+| `/i ChromeInstaller.msi` | Specifies the MSI file to install                              |
+| `TRANSFORMS=config.mst`  | Provides a `.mst` transform file to customize the installation |
+
+
+This command is the first stage payload's execution step, it's responsible for silently installing the malicious MSI with a custom MST file.
+
+#### Answer 
+
+`851ec4174b5490d53ba4ad06daf8a82a`
+
+### Question 3
+`What is the function that executes the second stage malicious payload?`
+
+
+**Analyze:**
+The use of `msiexec` with `TRANSFORMS=config.mst` indicates that the installer relies on a custom configuration, which raises suspicion. The `.mst` file likely modifies the behavior of the installation at runtime, potentially enabling malicious actions without altering the original `.msi`.
+
+Since `msiexec` only applies the transform in-memory during execution, it does not expose the final combined file. To fully understand what the malware performs, the `.msi` and `.mst` should be merged into a single installer using `msitran.exe`:
+
+```
+msitran.exe -a config.mst ChromeInstaller.msi merged_output.msi
+``` 
+
+After got the merged output, I plan to compare the suspicious `ChromeInstaller.msi` with the official MSI provided by Google at [this link](https://support.google.com/chrome/a/answer/9268614?hl=en).
+
+
+After extracting both MSI files, I noticed a key difference: **the official MSI from Google does not contain `core.dll`**, whereas the suspicious one does. This strongly suggests that `core.dll` was injected or bundled as part of the tampered MSI, and may be responsible for malicious activity.
+
+![alt text](/blog/img/R3CTF-2025/img-8.png)
+
+To begin the analysis of `core.dll`, I used PE-Bear for static analysis to review its exported and imported functions.
+I see that it have 2 functions: `DisplayUpdateInfo` and `FinalizeUpdateConfig`.
+
+![alt text](/blog/img/R3CTF-2025/img-9.png)
+
+In the import table, I noticed the use of ShellExecuteA from shell32.dll — a function commonly used to launch executables or open files, which is often associated with malicious behavior.
+![alt text](/blog/img/R3CTF-2025/img-10.png)
+
+
+To determine which function is responsible for executing the second-stage payload, I disassembled `core.dll` using IDA Pro.
+
+In `DisplayUpdateInfo`, I observed that it writes a buffer to disk via `fwrite` (But the usage on IDA quite strange so I am not sure what's going on). The buffer begins with a PDF file header, suggesting it drops or displays a decoy document.
+![alt text](/blog/img/R3CTF-2025/img-12.png)
+
+
+In `FinalizeUpdateConfig`, a similar `fwrite` call is made. But this time, the data written starts with a `MZ` header, indicating a Windows EXE or DLL is being dropped or prepared for execution.
+![alt text](/blog/img/R3CTF-2025/img-11.png)
+
+So from there I can conclude that `FinalizeUpdateConfig` is the function that executes the second stage malicious payload.
+
+
+
+#### Answer 
+
+`FinalizeUpdateConfig`
+
+### Question 4
+`What is the MITRE ATT&CK ID of the technology used in the third stage?`
+
+
+To answer this question, I need to dump the variable containing the `MZ` header found in the `FinalizeUpdateConfig` function.
+
+My script `IDAPython` for dumping:
+
+```python
+s, e = 0x000000018002E300, 0x000000018006A0FF   
+open("dump.bin", "wb").write(ida_bytes.get_bytes(s, (e - s)+1)
+```
+
+After dumped, I analyzed it using PE-Bear, and know that this one is a DLL file, because it has too many export functions
+
+and it named `chrome_elf.dll`
+
+![alt text](/blog/img/R3CTF-2025/img-13.png)
+
+
+There are many techniques related to DLL, so to clarify which one is used in this challenge, I have to debug the `FinalizeUpdateConfig` function to see how it works.
+I used `x64dbg` to debug the `FinalizeUpdateConfig` function with command:
+
+```
+C:\Windows\System32\rundll32.exe stage2.dll,#2
+```
+While debugging, I noticed that it searches for the chrome_elf.dll file in the original Chrome application directory
+
+
+![alt text](/blog/img/R3CTF-2025/img-14.png)
+
+Then, when it calls the ShellExecuteA function, it executes `chrome.exe`.
+
+
+From this behavior, it's clear that this is a DLL Side-Loading technique — a common method used by attackers to execute malicious code by tricking the system into loading a fake DLL instead of a legitimate one.
+#### Answer 
+`T1574.001`
+
+### Question 5
+`What is the function that executes the third stage malicious payload?`
+
+While doing static analysis on `chrome_elf.dll`, I noticed familiar imported functions such as `VirtualAlloc` and `EnumFontsW`. 
+
+These APIs are commonly used in malware, `VirtualAlloc` to allocate memory, and `EnumFontsW` as a known for execute shellcode. 
+![alt text](/blog/img/R3CTF-2025/img-15.png)
+
+![alt text](/blog/img/R3CTF-2025/img-16.png)
+Based on this, I focused my analysis on tracing these two functions to identify the code path that ultimately executes the **third-stage malicious payload**.
+
+
+I observed that both EnumFontsW and VirtualAlloc are used within the same function inside `chrome_elf.dll`.
+
+After cross-referencing it in IDA, I found that this function is directly called by `FinalizeUpdateConfig`, confirming its role in preparing and executing the third-stage payload.
+
+
+![alt text](/blog/img/R3CTF-2025/img-17.png)
+
+
+#### Answer 
+`GetInstallDetailsPayload`
+
+### Question 6
+`What is the algorithm and key used to decrypt the third-stage malicious payload?`
+
+So now that I’ve identified the function that executes the shellcode, I went back to FinalizeUpdateConfig and noticed that the function it calls to execute the shellcode takes a lot of parameters.
+
+
+![alt text](/blog/img/R3CTF-2025/img-18.png)
+
+
+When going deeper into that function, I found that it is likely the AES Expand Key function. So, to retrieve the key, I can simply set a breakpoint at this function.
+
+
+![alt text](/blog/img/R3CTF-2025/img-19.png)
+
+the key is: `89be5373aba9451d8d93e49ea23785b7`
+![alt text](/blog/img/R3CTF-2025/img-20.png)
+
+
+The function that calls Expand Key is `aes_cbc`, because it decrypts each 16-byte block using fnAES_Decrypt(...).
+
+Then it XORs the result with the IV or the previous ciphertext block using fnXOR(...).
+
+Finally, it updates the IV (v9) with the current ciphertext block.
+
+![alt text](/blog/img/R3CTF-2025/img-21.png)
+
+
+#### Answer
+ `aes_cbc_89be5373aba9451d8d93e49ea23785b7`
+
+### Question 7
+`What is the IP port of the malicious program to connect back to C2?`
+
+For this question, I can just simply breakpoint at `EnumFontsW` function, then step over and use `Wireshark` to capture the traffic. 
+
+![alt text](/blog/img/R3CTF-2025/img-22.png)
+
+#### Answer
+`156.238.233.121:8080`
+
+### Question 8
+`What is the algorithm and key used to decrypt the traffic?`
+
+I dumped the shellcode by `r8` register when breakpoint hit at `EnumFontsW` function, then I noticed below shellcode is PE file format. 
+![alt text](/blog/img/R3CTF-2025/img-23.png)
+
+
+That `PE` file is DLL, and the export function is `DLLManin` so this is reflective DLL.
+
+![alt text](/blog/img/R3CTF-2025/img-24.png)
+
+
+I searched the name of this DLL on Google, and found that it is Havoc Framework C2.
+
+![alt text](/blog/img/R3CTF-2025/img-25.png)
+
+This is open source and you can find it at [Havoc Framework GitHub](https://github.com/HavocFramework/Havoc)
+
+First off, I need to understand how this framework works. 
+
+The code below is main of the agent:
+
+
+![alt text](/blog/img/R3CTF-2025/img-26.png)
+
+1. Creates a new instance of the agent (Instance) and sets it up
+
+2. Calls DemonInit() to load system APIs and modules required for communication
+
+3. Calls DemonMetaData() to gather system information (like hostname, IP, OS, etc.) and prepare AES key/IV.
+
+4. Calls DemonRoutine() to manage the agent’s tasks:
+
+ + Connects to the C2 server.
+
+ + Receives and processes tasks (commands).
+
+ + Executes tasks, sleeps, and retries if necessary.
+
+`DemonMetaData` function is responsible for sending the AES key and IV to the server in the first packet (DEMON_INITIALIZE). This packet is used by the server to decrypt the agent's future traffic
+
+
+Here is  the package structure of  `DEMON_INITIALIZE` packet:
+![alt text](/blog/img/R3CTF-2025/img-27.png)
+
+
+
+I think I can retrieve it from the `capture.pcapng` file, but there is no such packet.
+
+Since we have the magic value `9fa27d00`, we can search for it in the memory of `chrome.exe`, which is the process was injected. While Havoc typically uses `deadbeef` as its magic value, this challenge uses a **customized header** to mark each packet.
+![alt text](/blog/img/R3CTF-2025/img-29.png)
+
+
+![alt text](/blog/img/R3CTF-2025/img-28.png)
+
+so I used Volatility3 to dump the memory of the process that was injected:
+```
+python vol.py -f /dump.raw windows.memmap --dump --pid 9020
+```
+
+With the magic bytes, I can search that dump file for the AES key and IV.
+
+![alt text](/blog/img/R3CTF-2025/img-31.png)
+
+KEY: `b07c3644328c8ce428c408ceca9ea23038f2f248f87ceeb03e040aaab07c5638`
+
+IV: `faf84258b23c46086a68d698ce4e3c32`
+
+And from the [source code](https://github.com/HavocFramework/Havoc/blob/main/payloads/Demon/include/crypt/AesCrypt.h), Havoc used AES-CTR  
+
+
+
+#### Answer
+ `aes_ctr_b07c3644328c8ce428c408ceca9ea23038f2f248f87ceeb03e040aaab07c5638`
+
+### Question 9
+`What is the md5 value of the executed powershell code?`
+
+Now that we have the AES key and IV, the next step is to decrypt the captured packets. I used [this script](https://github.com/Immersive-Labs-Sec/HavocC2-Forensics/blob/main/PacketCapture/havoc-pcap-parser.py) to automate the decryption process of the encrypted Havoc packets.
+
+
+```
+python3 decrypt.py --pcap new.pcapng --aes-key b07c3644328c8ce428c408ceca9ea23038f2f248f87ceeb03e040aaab07c5638 --aes-iv faf84258b23c46086a68d698ce4e3c32 --agent-id 467b75b8 --magic 9fa27d00 --save "decrypt"
+```
+After decrypted and checking some request and response packet  I  found there are only one about powershell
+
+![alt text](/blog/img/R3CTF-2025/img-34.png)
+
+
+```
+" G e t - C h i l d I t e m   * . l n k   |   F o r E a c h - O b j e c t   {   W r i t e - H o s t   $ _ . N a m e   ' - > '   $ ( ( N e w - O b j e c t   - C o m O b j e c t   W S c r i p t . S h e l l ) . C r e a t e S h o r t c u t ( $ _ . F u l l N a m e ) . T a r g e t P a t h )   } "    
+```
+This command lists all .lnk (shortcut) files in the current directory, and prints each shortcut's file name along with its actual target path.
+
+
+#### Answer
+ `aa948510c9e99a2a794eb9f93e448be5`
+
+### Question 10
+`What is the name of the scheduled task created by the attacker?`
+
+For this question, I  found this notification
+
+This mean the malware sets a registry key under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\SecurityUpdate` to achieve persistence on system startup.
+![alt text](/blog/img/R3CTF-2025/img-35.png)
+
+
+#### Answer
+ `SecurityUpdate`
+
+
+
+
+## DFIR III : who is spyder
+
+![alt text](/blog/img/R3CTF-2025/img-1.png)
+
+### Question 1
+`Submit the PIDs of all malicious processes and hacked processes, sorted in ascending numerical order and concatenated with underscores ('_').`
+
+#### Answer
+
+### Question 2
+`What is the host used by the encrypted channel?`
+
+#### Answer
+
+### Question 3
+`What are the encryption algorithm, encryption mode, key, and iv used in the encrypted channel?`
+#### Answer
+
+
+### Question 4
+`What was the file name of the content that the attacker finally attempted to obtain?`
+#### Answer
+
+### Question 5
+`What is the C2 infrastructure utilized by attackers to maintain persistent access? (Case-sensitive)`
+#### Answer
+
+### Question 6
+`What is the host used by the encrypted channel?`
+#### Answer
+
+
