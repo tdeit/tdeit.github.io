@@ -1,0 +1,137 @@
+---
+title: 'Hunting Exposed Pentest Agent Working Directories'
+description: ''
+date: '2026-12-10'
+tags: ['2026', 'Threat Intelligence']
+authors: ['tdeit']
+draft: false
+---
+Recently, I have seen quite a few posts and articles about exposed directories belonging to pentest agents.
+
+I became curious about this topic and decided to explore it myself to see how I could find similar cases.
+
+One thing I noticed is that many of these servers are already offline by the time the findings become public. I wanted to examine the logs and other artifacts to get a better understanding of the pentest activities, but unfortunately, these resources were no longer accessible.
+
+So, I decided to try hunting for these directories on my own.
+
+## 1. My approach
+
+I started by searching for exposed directory listings on FOFA.
+
+However, I quickly noticed that there were too many results. It was difficult to know where to start or which directories were actually related to pentest agents.
+
+![alt text](/blog/img/hunting-expose/image-3.png)
+
+I looked for previously published reports and articles about exposed pentest agent directories. From these reports, I selected three IP addresses as starting points:
+
+202.61.139.15 – [VulOne: A China-linked operator used AI agents to attack governments across Asia](https://vulone.com/blog/a-china-linked-operator-used-ai-agents-to-attack-governments-across-asia)
+
+152.42.200.25 – [Hunt.io: Chinese Operator SecFlow, Claude, Qwen, DeepSeek Asia](https://hunt.io/blog/chinese-operator-secflow-claude-qwen-deepseek-asia)
+
+139.180.197.150 – [Cisco Talos: Countering AI with AI – Reconstructing UAT-10147's Observed Operational Attack Chain](https://blog.talosintelligence.com/countering-ai-with-ai-reconstructing-uat-10147s-observed-operational-attack-chain)
+
+I then searched for these IP addresses on FOFA to examine their exposed directory listings, file names, and paths.
+
+My goal was to identify common patterns across these known cases. I wanted to understand what these directories had in common and whether those patterns could help me find other similar systems.
+
+I also looked into other published reports and IP addresses, but some searches did not return many useful files or details.
+
+I also noticed that each search engine collects data at different times, so the results can vary between platforms. Some files or services may appear in one search engine but not in another.
+
+Because of this, relying on a single platform may cause us to miss some interesting findings. Combining multiple search engines, such as FOFA, Censys,... could help us get a broader view.
+
+## 2. Building a new search query
+
+I then reviewed 03 IP addresses on FOFA to look for common patterns in their directory listings.
+
+Here are some examples from those cases:
+
+#### 202.61.139.15
+![alt text](/blog/img/hunting-expose/image.png)
+
+![alt text](/blog/img/hunting-expose/image-1.png)
+
+#### 152.42.200.25
+![alt text](/blog/img/hunting-expose/image-2.png)
+
+![alt text](/blog/img/hunting-expose/image-4.png)
+
+#### 139.180.197.150
+![alt text](/blog/img/hunting-expose/image-6.png)
+
+![alt text](/blog/img/hunting-expose/image-5.png)
+
+After reviewing them, I noticed that most directories contained Python scripts and other runtime-related files and directories.
+
+Based on these observations, I came up with the following FOFA query:
+
+```
+server="SimpleHTTP" && (title="Index of /" || title="Directory listing for /") && body=".py" && (body="__pycache__" || body="systemd-private-")
+```
+
+## 3. Narrowing down the search and interesting findings
+Even after applying these filters, I still found a relatively large number of exposed directories. 
+
+![alt text](/blog/img/hunting-expose/image-7.png)
+
+At this point, I made another assumption: IP addresses identified more than a month ago might have a lower chance of still being active. (This is just my personal assumption). Therefore, I decided to narrow down the search to data collected from November up to the present.
+![alt text](/blog/img/hunting-expose/image-8.png)
+
+#### Looking for exposed mail dumps
+
+While reading a report by [VULONE about an operator using AI agents to attack government entities across Asia](https://hunt.io/blog/chinese-operator-secflow-claude-qwen-deepseek-asia), I noticed that the exposed directory contained various artifacts related to their operations.
+
+This got me thinking about the types of data that might be collected during pentesting activities. Besides scripts and configuration files, could these environments also contain collected data such as email dumps?
+
+I decided to explore this idea by adding `dumpmail` to my search query. It was a simple experiment, but it led me to two interesting findings.
+
+![alt text](/blog/img/hunting-expose/image-9.png)
+
+Here is a closer look at each case.
+
+### 3.1. Case 1 - IT organization in Brazil
+
+There are several emails associated with ETIPI, an IT organization in the Brazilian state of Piauí.
+
+![alt text](/blog/img/hunting-expose/image-11.png)
+
+### 3.2. Case 2 - Eswatini Government
+
+I notieced `.MD` file that appeared to be an internal Red Team project handover document related to a government environment in Eswatini.
+
+It contained much more than ordinary scripts or execution logs. The document provided an overview of the operation, including compromised environments, collected artifacts, exposed credentials, and sensitive government data.
+
+Some of the documented findings included:
+
++ Active Directory compromise across multiple domains.
+
++ Access to government financial systems and databases.
+
++ Exposure of confidential government documents and SharePoint data.
+
++ Sensitive credentials recovered from an endpoint.
+
++ Email-related information and other collected artifacts.
+
+![alt text](/blog/img/hunting-expose/image-10.png)
+
+![alt text](/blog/img/hunting-expose/image-12.png)
+
+
+## 4. What's next?
+
+One of the biggest challenges is that there are still many exposed IP addresses that need further investigation.
+
+Even after applying some filters, the number of potential targets remains relatively large. Each environment may contain different files, scripts, logs, reports, and other artifacts. Reviewing everything manually would take a significant amount of time.
+
+I am currently exploring ways to make this process more efficient by building a small workflow to automate data collection and filtering.
+
+The idea is to use patterns observed in previously identified cases to discover similar exposed directories and prioritize potentially interesting findings, rather than manually reviewing every result.
+
+However, this approach is still a work in progress, and the results are not very promising yet. There is still a lot to improve, especially when it comes to reducing unrelated results and identifying the most relevant environments.
+
+I may share more about this approach in a separate post once I have something more useful to show.
+
+For now, I just wanted to share my initial exploration and a few interesting findings.
+
+If you have explored something similar or have any ideas, I would be happy to hear your thoughts!
